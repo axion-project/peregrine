@@ -1291,10 +1291,16 @@ def main(argv=None):
             ap.error("--dump and --links need a URL")
         width = args.width or term_width()
         try:
-            return cmd_dump(fetcher, target, width, links_only=args.links)
+            rc = cmd_dump(fetcher, target, width, links_only=args.links)
+            sys.stdout.flush()
+            return rc
         except BrokenPipeError:
+            # Downstream closed the pipe (head, grep -q, less quit early).
+            # Point stdout at /dev/null so interpreter shutdown does not
+            # retry the flush and report a second broken pipe.
             try:
-                sys.stdout.close()
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, sys.stdout.fileno())
             except Exception:
                 pass
             os._exit(0)
