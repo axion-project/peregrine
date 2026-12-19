@@ -26,7 +26,8 @@ import zlib
 from html.parser import HTMLParser
 from http.cookiejar import MozillaCookieJar
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote_plus, urlencode, urljoin, urlparse
+from email.message import Message
+from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlparse
 from urllib.request import HTTPSHandler, HTTPCookieProcessor, Request, build_opener
 
 __version__ = "1.0.0"
@@ -71,11 +72,51 @@ def save_json(name, data):
 # --------------------------------------------------------------------------
 
 class Page:
-    def __init__(self, url, ctype, text, raw=None):
+    def __init__(self, url, ctype, text, download_path=None, download_size=0):
         self.url = url
         self.ctype = ctype
         self.text = text
-        self.raw = raw
+        self.download_path = download_path
+        self.download_size = download_size
+
+
+def download_name(disposition, url):
+    """Filename for a download: Content-Disposition first, then the URL.
+
+    Server-supplied names are reduced to a basename so a hostile or sloppy
+    header cannot write outside the downloads directory.
+    """
+    name = None
+    if disposition:
+        msg = Message()
+        msg["Content-Disposition"] = disposition
+        name = msg.get_filename()
+    if not name:
+        name = unquote(urlparse(url).path.rsplit("/", 1)[-1])
+    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.replace("\x00", "").strip()
+    if name in ("", ".", ".."):
+        return "download.bin"
+    return name
+
+
+def open_download(name):
+    """Open a new file in the downloads directory, never overwriting.
+
+    Same-name downloads get a numeric suffix: report.pdf, report (1).pdf.
+    O_EXCL makes the check-and-create atomic.
+    """
+    ensure_home()
+    stem, ext = os.path.splitext(name)
+    for n in range(10000):
+        candidate = name if n == 0 else "%s (%d)%s" % (stem, n, ext)
+        path = os.path.join(HOME, "downloads", candidate)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        return path, os.fdopen(fd, "wb")
+    raise OSError("too many downloads named %s" % name)
 
 
 class Fetcher:
@@ -97,7 +138,37 @@ class Fetcher:
         except Exception:
             pass
 
-    def get(self, url, data=None, referer=None, timeout=20):
+    @staticmethod
+    def _chunks(resp, enc):
+        """Yield the response body in pieces, decompressing as it arrives."""
+        if "gzip" in enc:
+            src = gzip.GzipFile(fileobj=resp)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    return
+                yield chunk
+        elif "deflate" in enc:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out = decomp.decompress(chunk)
+                if out:
+                    yield out
+            out = decomp.flush()
+            if out:
+                yield out
+        else:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    return
+                yield chunk
+
+    def get(self, url, data=None, referer=None, timeout=20,
+            save_download=False, sink=None):
         headers = {
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -110,8 +181,46 @@ class Fetcher:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         req = Request(url, data=data, headers=headers)
         resp = self.opener.open(req, timeout=timeout)
-        body = resp.read()
         enc = (resp.headers.get("Content-Encoding") or "").lower()
+        ctype = (resp.headers.get("Content-Type") or "text/html").lower()
+        disposition = resp.headers.get("Content-Disposition") or ""
+        final = resp.geturl()
+        is_text = (ctype.startswith("text/") or "html" in ctype
+                   or "xml" in ctype or "json" in ctype)
+        if disposition.lower().startswith("attachment"):
+            is_text = False
+        if not is_text:
+            # Stream downloads to disk (or to the caller's sink) in chunks
+            # instead of holding the whole body in memory.
+            path = None
+            if sink is not None:
+                fh = sink
+            elif save_download:
+                path, fh = open_download(download_name(disposition, final))
+            else:
+                fh = None
+            size = 0
+            try:
+                for chunk in self._chunks(resp, enc):
+                    size += len(chunk)
+                    if fh is not None:
+                        fh.write(chunk)
+            except Exception:
+                if path is not None:
+                    fh.close()
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                resp.close()
+                self.save_cookies()
+            if path is not None:
+                fh.close()
+            return Page(final, ctype, None,
+                        download_path=path, download_size=size)
+        body = resp.read()
         if "gzip" in enc:
             try:
                 body = gzip.decompress(body)
@@ -122,25 +231,21 @@ class Fetcher:
                 body = zlib.decompress(body, -zlib.MAX_WBITS)
             except Exception:
                 pass
-        ctype = (resp.headers.get("Content-Type") or "text/html").lower()
-        final = resp.geturl()
         resp.close()
         self.save_cookies()
-        if ctype.startswith("text/") or "html" in ctype or "xml" in ctype or "json" in ctype:
-            charset = "utf-8"
-            m = re.search(r"charset=([\w\-]+)", ctype)
+        charset = "utf-8"
+        m = re.search(r"charset=([\w\-]+)", ctype)
+        if m:
+            charset = m.group(1)
+        else:
+            m = re.search(rb'charset=["\']?([\w\-]+)', body[:4096], re.I)
             if m:
-                charset = m.group(1)
-            else:
-                m = re.search(rb'charset=["\']?([\w\-]+)', body[:4096], re.I)
-                if m:
-                    charset = m.group(1).decode("ascii", "replace")
-            try:
-                text = body.decode(charset, "replace")
-            except LookupError:
-                text = body.decode("utf-8", "replace")
-            return Page(final, ctype, text)
-        return Page(final, ctype, None, raw=body)
+                charset = m.group(1).decode("ascii", "replace")
+        try:
+            text = body.decode(charset, "replace")
+        except LookupError:
+            text = body.decode("utf-8", "replace")
+        return Page(final, ctype, text)
 
 
 def normalize(target):
@@ -749,7 +854,8 @@ class Browser:
         url = normalize(url)
         self.status("loading %s ..." % url[:60], flush=True)
         try:
-            page = self.fetch.get(url, data=data, referer=referer)
+            page = self.fetch.get(url, data=data, referer=referer,
+                                  save_download=True)
         except HTTPError as e:
             body = ""
             try:
@@ -767,12 +873,9 @@ class Browser:
             self.msg = "cannot load: %s" % getattr(e, "reason", e)
             self.draw()
             return
-        if page.raw is not None:
-            name = os.path.basename(urlparse(page.url).path) or "download.bin"
-            path = os.path.join(HOME, "downloads", name)
-            with open(path, "wb") as fh:
-                fh.write(page.raw)
-            self.msg = "saved %s (%d KB)" % (path, len(page.raw) // 1024)
+        if page.download_path is not None:
+            self.msg = "saved %s (%d KB)" % (page.download_path,
+                                             page.download_size // 1024)
             self.draw()
             return
         entry = {"url": page.url, "src": page.text, "ctype": page.ctype,
@@ -1250,9 +1353,9 @@ def term_width(default=100):
 
 
 def cmd_dump(fetcher, url, width, links_only=False):
-    page = fetcher.get(normalize(url))
-    if page.raw is not None:
-        sys.stdout.buffer.write(page.raw)
+    page = fetcher.get(normalize(url), sink=sys.stdout.buffer)
+    if page.text is None:
+        # Binary or attachment: already streamed to stdout by get().
         return 0
     if "html" in page.ctype or "xml" in page.ctype:
         doc = render_html(page.text, page.url, width)
