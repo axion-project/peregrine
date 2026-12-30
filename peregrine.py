@@ -37,6 +37,8 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/124.0 Safari/537.36 peregrine/" + __version__)
 SEARCH = "https://html.duckduckgo.com/html/?q={}"
 START = "https://html.duckduckgo.com/html/"
+MAX_BODY = 16 * 1024 * 1024       # compressed response cap
+MAX_DECODED = 32 * 1024 * 1024    # decompressed response cap
 
 # style bits
 BOLD, UL, LINK, FIELD, DIM, HEAD, MONO = 1, 2, 4, 8, 16, 32, 64
@@ -47,8 +49,13 @@ BOLD, UL, LINK, FIELD, DIM, HEAD, MONO = 1, 2, 4, 8, 16, 32, 64
 # --------------------------------------------------------------------------
 
 def ensure_home():
-    os.makedirs(HOME, exist_ok=True)
-    os.makedirs(os.path.join(HOME, "downloads"), exist_ok=True)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(HOME, "downloads"), mode=0o700, exist_ok=True)
+    for path in (HOME, os.path.join(HOME, "downloads")):
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
 
 
 def load_json(name, default):
@@ -60,11 +67,23 @@ def load_json(name, default):
 
 
 def save_json(name, data):
+    """Write state atomically so a failed save never truncates the old file."""
+    tmp = os.path.join(HOME, ".%s.tmp.%d" % (name, os.getpid()))
     try:
-        with open(os.path.join(HOME, name), "w", encoding="utf-8") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=1)
-    except Exception:
-        pass
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, os.path.join(HOME, name))
+        return True
+    except Exception as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print("peregrine: cannot save %s: %s" % (name, e), file=sys.stderr)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -112,11 +131,18 @@ def open_download(name):
         candidate = name if n == 0 else "%s (%d)%s" % (stem, n, ext)
         path = os.path.join(HOME, "downloads", candidate)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(path, flags, 0o600)
         except FileExistsError:
             continue
         return path, os.fdopen(fd, "wb")
     raise OSError("too many downloads named %s" % name)
+
+
+class ResponseTooLarge(OSError):
+    pass
 
 
 class Fetcher:
@@ -127,45 +153,61 @@ class Fetcher:
             ctx.verify_mode = ssl.CERT_NONE
         self.jar = MozillaCookieJar(os.path.join(HOME, "cookies.txt"))
         try:
-            self.jar.load(ignore_discard=True, ignore_expires=True)
+            self.jar.load()
         except Exception:
             pass
         self.opener = build_opener(HTTPCookieProcessor(self.jar), HTTPSHandler(context=ctx))
 
     def save_cookies(self):
         try:
-            self.jar.save(ignore_discard=True, ignore_expires=True)
+            self.jar.save()
         except Exception:
             pass
 
     @staticmethod
-    def _chunks(resp, enc):
-        """Yield the response body in pieces, decompressing as it arrives."""
+    def _chunks(resp, enc, limit=None):
+        """Yield the response body in pieces, decompressing as it arrives.
+
+        With limit set, raise ResponseTooLarge once the decompressed body
+        grows past it, so a hostile page cannot exhaust phone memory.
+        """
+        total = 0
+
+        def checked(chunk):
+            nonlocal total
+            total += len(chunk)
+            if limit is not None and total > limit:
+                raise ResponseTooLarge(
+                    "response larger than %d MB, not loaded"
+                    % (limit // (1024 * 1024)))
+            return chunk
+
         if "gzip" in enc:
             src = gzip.GzipFile(fileobj=resp)
             while True:
                 chunk = src.read(65536)
                 if not chunk:
                     return
-                yield chunk
+                yield checked(chunk)
         elif "deflate" in enc:
             decomp = zlib.decompressobj(-zlib.MAX_WBITS)
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     break
-                out = decomp.decompress(chunk)
-                if out:
-                    yield out
+                out = decomp.decompress(chunk, 65536)
+                while out:
+                    yield checked(out)
+                    out = decomp.decompress(decomp.unconsumed_tail, 65536)
             out = decomp.flush()
             if out:
-                yield out
+                yield checked(out)
         else:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     return
-                yield chunk
+                yield checked(chunk)
 
     def get(self, url, data=None, referer=None, timeout=20,
             save_download=False, sink=None):
@@ -220,17 +262,14 @@ class Fetcher:
                 fh.close()
             return Page(final, ctype, None,
                         download_path=path, download_size=size)
-        body = resp.read()
-        if "gzip" in enc:
-            try:
-                body = gzip.decompress(body)
-            except Exception:
-                pass
-        elif "deflate" in enc:
-            try:
-                body = zlib.decompress(body, -zlib.MAX_WBITS)
-            except Exception:
-                pass
+        try:
+            body = b"".join(self._chunks(resp, enc, limit=MAX_DECODED))
+        except ResponseTooLarge:
+            resp.close()
+            self.save_cookies()
+            raise
+        except Exception:
+            body = b""
         resp.close()
         self.save_cookies()
         charset = "utf-8"
@@ -859,7 +898,7 @@ class Browser:
         except HTTPError as e:
             body = ""
             try:
-                body = e.read().decode("utf-8", "replace")
+                body = e.read(MAX_BODY + 1)[:MAX_BODY].decode("utf-8", "replace")
             except Exception:
                 pass
             if body and len(body) > 40:
